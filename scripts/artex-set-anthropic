@@ -1,0 +1,99 @@
+#!/system/bin/sh
+# Interactive local helper to link your Anthropic API key into ARTEX
+set -e
+
+if [ "$(id -u)" -ne 0 ]; then
+  exec su -c "/data/adb/ksu/bin/artex-set-anthropic"
+fi
+
+echo "=== Link Anthropic API Key to ARTEX ==="
+printf "Paste your Anthropic API key (sk-ant-...): "
+stty -echo 2>/dev/null || true
+IFS= read -r API_KEY
+stty echo 2>/dev/null || true
+echo ""
+
+if [ -z "$API_KEY" ]; then
+  echo "[!] Empty key, aborted." >&2
+  exit 1
+fi
+
+echo ""
+echo "Select Claude model:"
+echo "  1) claude-sonnet-4-6  (recommended - fast & smart)"
+echo "  2) claude-opus-4-6    (strongest reasoning)"
+echo "  3) claude-haiku-4-5   (fastest / cheapest)"
+echo "  4) Custom model ID"
+printf "Choice [1]: "
+IFS= read -r CHOICE
+case "$CHOICE" in
+  2) MODEL="claude-opus-4-6" ;;
+  3) MODEL="claude-haiku-4-5" ;;
+  4)
+    printf "Enter model ID: "
+    IFS= read -r MODEL
+    ;;
+  *) MODEL="claude-sonnet-4-6" ;;
+esac
+
+# Make safe key hint (e.g. sk-ant-...abcd)
+PREFIX="$(printf '%s' "$API_KEY" | cut -c1-7)"
+LEN="${#API_KEY}"
+if [ "$LEN" -gt 12 ]; then
+  SUFFIX="$(printf '%s' "$API_KEY" | tail -c 5)"
+  HINT="${PREFIX}...${SUFFIX}"
+else
+  HINT="set"
+fi
+
+# Escape single quotes for SQL
+SQL_KEY="$(printf '%s' "$API_KEY" | sed "s/'/''/g")"
+SQL_MODEL="$(printf '%s' "$MODEL" | sed "s/'/''/g")"
+SQL_HINT="$(printf '%s' "$HINT" | sed "s/'/''/g")"
+
+# Ensure Postgres is running
+T_PREFIX="/data/data/com.termux/files/usr"
+T_HOME="/data/data/com.termux/files/home"
+T_UID="$(stat -c %u /data/data/com.termux/files)"
+PGDATA="$T_HOME/artex_pgdata"
+su "$T_UID" -g "$T_UID" -G 3003 -c "export HOME=$T_HOME PREFIX=$T_PREFIX PATH=$T_PREFIX/bin:\$PATH LD_LIBRARY_PATH=$T_PREFIX/lib TMPDIR=$T_PREFIX/tmp; pg_ctl -D $PGDATA status >/dev/null 2>&1 || pg_ctl -D $PGDATA -l $T_HOME/artex_pg.log start" >/dev/null 2>&1
+
+PGPASS="$(sed -n 's/.*"password"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' /data/local/nhsystem/kali-arm64/opt/artex/config.json | head -n 1)"
+
+su "$T_UID" -g "$T_UID" -G 3003 -c "PGPASSWORD='$PGPASS' $T_PREFIX/bin/psql -h 127.0.0.1 -U artex -d artex" <<SQL
+UPDATE llm_profiles SET is_default = false WHERE is_default = true;
+INSERT INTO llm_profiles (
+    name, format, base_url, model, api_key, api_key_hint,
+    context_window_k, is_default, streaming
+) VALUES (
+    'Anthropic Claude',
+    'anthropic',
+    'https://api.anthropic.com',
+    '$SQL_MODEL',
+    '$SQL_KEY',
+    '$SQL_HINT',
+    200,
+    true,
+    true
+)
+ON CONFLICT (name) DO UPDATE SET
+    format = EXCLUDED.format,
+    base_url = EXCLUDED.base_url,
+    model = EXCLUDED.model,
+    api_key = EXCLUDED.api_key,
+    api_key_hint = EXCLUDED.api_key_hint,
+    context_window_k = EXCLUDED.context_window_k,
+    is_default = true,
+    streaming = true;
+SQL
+
+echo ""
+echo "[*] Restarting ARTEX to load Anthropic ($MODEL)..."
+/data/adb/ksu/bin/artex-stop >/dev/null 2>&1 || true
+/data/adb/ksu/bin/artex-start
+
+echo ""
+echo "[*] Verifying ARTEX engine log:"
+su "$T_UID" -g "$T_UID" -G 3003 -c "PGPASSWORD='$PGPASS' $T_PREFIX/bin/psql -h 127.0.0.1 -U artex -d artex -t -c 'SELECT text FROM server_logs ORDER BY id DESC LIMIT 3;'"
+echo ""
+echo "[OK] Done! Reopen or refresh the ARTEX app."
